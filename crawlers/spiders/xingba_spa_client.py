@@ -10,32 +10,30 @@ import requests
 
 BUNDLE_INFO = "1, com.xingba.web.online"
 DEFAULT_SITE = "https://www.bin7sha1n.website"
-# zsxer 在部分 CI 出口 DNS 会失败，仅作末位兜底，不优先
+# zsxer 在 CI/部分网络 DNS 失败，已从默认线路移除
 AUTH_LINES = (
     "https://auth-server.hhg3e.com",
     "https://auth-server.hah6w.com",
     "https://auth-server.xcfk3.com",
-    "https://auth-server.zsxer.top",
 )
 FALLBACK_CENTERS = (
     "https://center-server.hhg3e.com",
     "https://center-server.hah6w.com",
     "https://center-server.xcfk3.com",
-    "https://center-server.zsxer.top",
 )
 FALLBACK_SEARCHES = (
     "https://search-server.hhg3e.com",
     "https://search-server.hah6w.com",
     "https://search-server.xcfk3.com",
-    "https://search-server.zsxer.top",
 )
 FALLBACK_SOCIALS = (
     "https://social-server.hhg3e.com",
     "https://social-server.hah6w.com",
     "https://social-server.xcfk3.com",
-    "https://social-server.zsxer.top",
 )
 FALLBACK_Z_S3 = "https://photos.x5ewt.com"
+# 登录人机验证（PoW captcha）错误码；列表/下载用游客 token 即可
+LOGIN_CAPTCHA_TYPE = 300007
 
 JWT_RE = re.compile(r"eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+")
 
@@ -91,22 +89,18 @@ def _as_list(value: Any) -> list[str]:
 
 
 def _prefer_hosts(hosts: list[str], *fallbacks: str) -> list[str]:
-    """优先 API 返回线路；zsxer 放到最后（CI 上常 DNS 失败）。"""
+    """优先 API 返回线路；过滤 zsxer（DNS 常失败）。"""
     ordered: list[str] = []
     seen: set[str] = set()
 
     def add(h: str) -> None:
         h = (h or "").rstrip("/")
-        if not h or h in seen:
+        if not h or h in seen or "zsxer" in h:
             return
         seen.add(h)
         ordered.append(h)
 
-    primary = [x for x in hosts if x and "zsxer" not in x]
-    zsxer = [x for x in hosts if x and "zsxer" in x]
-    fb_primary = [x for x in fallbacks if x and "zsxer" not in x]
-    fb_zsxer = [x for x in fallbacks if x and "zsxer" in x]
-    for h in primary + fb_primary + zsxer + fb_zsxer:
+    for h in list(hosts) + list(fallbacks):
         add(h)
     return ordered
 
@@ -146,12 +140,14 @@ class XingbaSpaClient:
 
     def bootstrap(self) -> None:
         self.refresh_lines()
+        # 账号登录常触发人机验证(300007)；游客 token 已足够 Search/Download
         if self.user_name and self.password:
-            self.login(self.user_name, self.password)
-        else:
-            self.token = self._guest_token_from_ssr()
-            if self.token:
-                self.session.headers["authorization"] = self.token
+            try:
+                self.login(self.user_name, self.password)
+                return
+            except Exception:
+                pass
+        self.guest_login()
 
     def refresh_lines(self) -> None:
         last_err: Exception | None = None
@@ -180,15 +176,61 @@ class XingbaSpaClient:
                 z_hosts = _prefer_hosts(_as_list(data.get("z-s3")), FALLBACK_Z_S3)
                 if z_hosts:
                     self.z_s3 = z_hosts[0]
-                return
+                if self.centers and self.searches:
+                    return
             except Exception as e:
                 last_err = e
-        # auth 全挂时仍保留多条非 zsxer 兜底，避免只剩一个死域名
+        # auth 全挂 / 404：用内置非 zsxer 兜底
         self.centers = list(FALLBACK_CENTERS)
         self.searches = list(FALLBACK_SEARCHES)
         self.socials = list(FALLBACK_SOCIALS)
         if last_err:
             pass
+
+    def guest_login(self) -> str:
+        """游客登录：Header Token，可拉取版块列表与种子。"""
+        last_err: Exception | None = None
+        probe_timeout = min(12.0, float(self.timeout))
+        body = {"package_id": 1}
+        for center in self.centers:
+            try:
+                resp = self.session.post(
+                    f"{center}/User/Account/Guest",
+                    json=body,
+                    timeout=probe_timeout,
+                )
+                token = resp.headers.get("Token") or resp.headers.get("token") or ""
+                data: Any = None
+                if resp.ok:
+                    try:
+                        data = resp.json()
+                    except Exception:
+                        data = None
+                if (
+                    resp.status_code == 200
+                    and token
+                    and (
+                        not isinstance(data, dict)
+                        or str(data.get("status", "")).upper() == "SUCCESS"
+                    )
+                ):
+                    self.token = token
+                    self.session.headers["authorization"] = token
+                    self.centers = [center] + [c for c in self.centers if c != center]
+                    return token
+                last_err = RuntimeError(
+                    f"{center} guest -> {resp.status_code} {resp.text[:200]}"
+                )
+            except Exception as e:
+                last_err = e
+                continue
+        # 最后试 SSR 嵌入 token（旧站）
+        token = self._guest_token_from_ssr()
+        if token:
+            self.token = token
+            self.session.headers["authorization"] = token
+            return token
+        raise RuntimeError(f"SPA guest login failed: {last_err}")
 
     def login(self, user_name: str, password: str) -> str:
         body = {
@@ -205,22 +247,44 @@ class XingbaSpaClient:
                     json=body,
                     timeout=probe_timeout,
                 )
+                data: Any = None
+                try:
+                    data = resp.json() if resp.content else None
+                except Exception:
+                    data = None
+                # 人机验证挑战体里也有 eyJ...，绝不能当登录 token
+                if isinstance(data, dict):
+                    status = str(data.get("status", "")).upper()
+                    msg = data.get("msg")
+                    if status != "SUCCESS":
+                        mtype = msg.get("type") if isinstance(msg, dict) else None
+                        if mtype == LOGIN_CAPTCHA_TYPE:
+                            raise RuntimeError(
+                                f"{center} login requires captcha (type={LOGIN_CAPTCHA_TYPE})"
+                            )
+                        last_err = RuntimeError(
+                            f"{center} login -> {resp.status_code} {resp.text[:200]}"
+                        )
+                        continue
                 token = resp.headers.get("Token") or resp.headers.get("token") or ""
-                if not token and resp.ok:
-                    # rare: token in body
-                    try:
-                        token = self._find_jwt(resp.json()) or ""
-                    except Exception:
-                        token = ""
+                if not token and isinstance(data, dict):
+                    # 仅 SUCCESS 响应才从 body 取 token
+                    if str(data.get("status", "")).upper() == "SUCCESS":
+                        token = self._find_jwt(data) or ""
                 if resp.status_code == 200 and token:
                     self.token = token
                     self.session.headers["authorization"] = token
-                    # promote working center
                     self.centers = [center] + [c for c in self.centers if c != center]
                     return token
                 last_err = RuntimeError(
                     f"{center} login -> {resp.status_code} {resp.text[:200]}"
                 )
+            except RuntimeError as e:
+                # captcha：换中心也一样，直接抛出让 bootstrap 走 guest
+                if "captcha" in str(e):
+                    raise
+                last_err = e
+                continue
             except Exception as e:
                 last_err = e
                 continue
